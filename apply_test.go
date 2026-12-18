@@ -3,6 +3,7 @@ package braid
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/Anhui-tqhuang/eddy"
@@ -129,6 +130,10 @@ func TestApply_rejected_writesNothing(t *testing.T) {
 		}, ErrInvalid},
 		{"empty_instance", func() error {
 			_, err := b.Apply(ctx, b.db, "", fullA)
+			return err
+		}, ErrInvalid},
+		{"instance_too_long", func() error {
+			_, err := b.Apply(ctx, b.db, strings.Repeat("x", MaxInstanceLen+1), fullA)
 			return err
 		}, ErrInvalid},
 		{"caller_rolls_back", func() error {

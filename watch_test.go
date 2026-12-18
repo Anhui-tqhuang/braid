@@ -114,6 +114,56 @@ func TestWatch_pollFindsChangesWithoutNotify(t *testing.T) {
 	}
 }
 
+func TestWatch_pollRunsUnderConstantNotifications(t *testing.T) {
+	ctx := context.Background()
+	b := testBraid(t, testRegistry(t), WithWatchPoll(50*time.Millisecond))
+	if _, err := b.Apply(ctx, b.db, "i1", fullA); err != nil {
+		t.Fatal(err)
+	}
+	w := watch(t, b, Filter{Instances: []string{"i1"}})
+	first := next(t, w)
+
+	// Notifications for another instance keep arriving faster than the poll
+	// interval; the poll must still run.
+	spam, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	defer func() { stop(); <-done }()
+	go func() {
+		defer close(done)
+		for spam.Err() == nil {
+			if _, err := b.db.Exec(spam, "SELECT pg_notify('braid', 'other')"); err != nil && spam.Err() == nil {
+				t.Error(err)
+			}
+		}
+	}()
+	if _, err := b.db.Exec(ctx, "UPDATE braid_instance SET version = version + 1, phase = 'ready'"); err != nil {
+		t.Fatal(err)
+	}
+	if s := next(t, w); s.Version <= first.Version || s.Phase != PhaseReady {
+		t.Fatalf("polled state = %+v", s)
+	}
+}
+
+func TestWatch_recreatedInstanceIsNews(t *testing.T) {
+	ctx := context.Background()
+	b := testBraid(t, testRegistry(t))
+	if _, err := b.Apply(ctx, b.db, "i1", Desired{}); err != nil {
+		t.Fatal(err)
+	}
+	before := get(t, b, "i1").Version
+	if _, err := b.db.Exec(ctx, "DELETE FROM braid_instance"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Apply(ctx, b.db, "i1", Desired{}); err != nil {
+		t.Fatal(err)
+	}
+	// Versions never repeat, so a watcher that missed the delete still sees
+	// the new instance as a change.
+	if after := get(t, b, "i1").Version; after <= before {
+		t.Fatalf("version after re-create = %d, want above %d", after, before)
+	}
+}
+
 func TestWatch_nextHonoursContext(t *testing.T) {
 	b := testBraid(t, testRegistry(t))
 	w := watch(t, b, Filter{})

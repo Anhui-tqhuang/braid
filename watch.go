@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -26,6 +27,7 @@ type Watcher struct {
 	conn  *pgx.Conn
 	known map[string]int64 // instance -> version last returned
 	queue []State
+	poll  time.Time // when the next catch-up is due
 }
 
 // Watch starts following the instances f selects. Close the Watcher when
@@ -90,7 +92,12 @@ func (w *Watcher) wait(ctx context.Context) error {
 			return nil
 		}
 	}
-	wctx, cancel := context.WithTimeout(ctx, w.b.cfg.poll)
+	// The poll runs on its own clock: notifications, even ones the filter
+	// drops, do not put it off.
+	if !time.Now().Before(w.poll) {
+		return w.catchUp(ctx)
+	}
+	wctx, cancel := context.WithDeadline(ctx, w.poll)
 	defer cancel()
 	n, err := w.conn.WaitForNotification(wctx)
 	switch {
@@ -115,6 +122,7 @@ func (w *Watcher) wait(ctx context.Context) error {
 // catchUp compares every matching instance's version with what was last
 // returned, and queues the ones that changed or disappeared.
 func (w *Watcher) catchUp(ctx context.Context) error {
+	w.poll = time.Now().Add(w.b.cfg.poll)
 	ids, err := matchingIDs(ctx, w.b.db, w.f)
 	if err != nil {
 		return fmt.Errorf("braid: watch: %w", err)
@@ -159,8 +167,8 @@ func (w *Watcher) refresh(ctx context.Context, ids []string) error {
 	found := make(map[string]bool, len(states))
 	for _, s := range states {
 		found[s.Instance] = true
-		// Versions only go up while an instance exists; a different one
-		// (lower, too: deleted and created again) is news.
+		// Versions only go up and are never reused, so a different one is
+		// news.
 		if v, seen := w.known[s.Instance]; !seen || s.Version != v {
 			w.known[s.Instance] = s.Version
 			w.queue = append(w.queue, s)

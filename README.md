@@ -142,7 +142,7 @@ func (machines) Ensure(ctx context.Context, r braid.NodeRequest) (braid.Result, 
 | `Phase` | `waiting` (accepted, nothing can start yet), `changing`, `ready`, `degraded` (an element failed for good), `deleting`; Watch also reports `deleted` once |
 | `Generation` | Goes up on every `Apply` and `Delete` |
 | `ObservedGeneration` | The generation last fully converged; `s.Caught()` is ready at the latest generation |
-| `Version` | Goes up on every change to the instance or any of its elements |
+| `Version` | Goes up on every change to the instance or any of its elements; drawn from one sequence, so never reused |
 | `Nodes`, `Edges` | Each element's spec, `Refs`, `State` (`pending`, `ensuring`, `ready`, `failed`, `removing`), `Removed`, the driver's last `Result`, and its last `Error` |
 
 ## Watch
@@ -150,9 +150,9 @@ func (machines) Ensure(ctx context.Context, r braid.NodeRequest) (braid.Result, 
 `Watch` listens with `LISTEN braid` on a connection of its own. Every status change bumps the instance's version and sends `NOTIFY` in the same transaction, so a watcher never hears about a change that rolled back.
 
 - **Full state first.** The first `Next` calls return every matching instance as it is now.
-- **Latest state, not every step.** Changes close together may arrive as one. Versions per instance only go up, so stale reads are dropped.
+- **Latest state, not every step.** Changes close together may arrive as one. Versions only go up and are never reused, even by an instance deleted and created again, so stale reads are dropped.
 - **Reconnects catch up.** If the connection drops, the watcher connects again and returns every instance that changed or vanished meanwhile.
-- **A poll as a safety net** (`WithWatchPoll`, 30 seconds by default) compares versions in case a notification was missed.
+- **A poll as a safety net** (`WithWatchPoll`, 30 seconds by default) compares versions in case a notification was missed. It keeps its own clock, so a stream of notifications does not put it off.
 
 A caller that restarts takes the full state again by calling `Watch` (or `Snapshot`).
 

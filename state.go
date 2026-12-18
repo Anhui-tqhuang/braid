@@ -13,7 +13,9 @@ type State struct {
 	// Generation counts Apply and Delete calls. ObservedGeneration is the
 	// generation that was last fully converged (Phase ready).
 	Generation, ObservedGeneration int64
-	// Version goes up on every change to the instance or its elements.
+	// Version goes up on every change to the instance or its elements. It
+	// comes from one sequence for all instances, so it is never reused, even
+	// by an instance deleted and created again.
 	Version int64
 	Nodes   []NodeStatus
 	Edges   []EdgeStatus

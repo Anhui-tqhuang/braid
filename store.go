@@ -296,14 +296,15 @@ func markDeleting(ctx context.Context, tx *eddy.Tx, instance string) error {
 }
 
 // touch bumps the version of each instance and tells watchers once the
-// transaction commits. The version update takes the instance's row lock, so
-// versions of one instance only go up.
+// transaction commits. Versions come from a sequence and the update takes
+// the instance's row lock, so versions of one instance only go up and are
+// never reused.
 func touch(ctx context.Context, q eddy.Querier, instances []string) error {
 	if len(instances) == 0 {
 		return nil
 	}
 	_, err := q.Exec(ctx, `WITH t AS (
-			UPDATE braid_instance SET version = version + 1, updated_at = now()
+			UPDATE braid_instance SET version = nextval('braid_version'), updated_at = now()
 			WHERE id = ANY($1::text[]) RETURNING id)
 		SELECT count(pg_notify('`+notifyChannel+`', id)) FROM t`, instances)
 	if err != nil {

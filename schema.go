@@ -13,16 +13,21 @@ const migrateLock int64 = 0x6272_6169_646d_6967 // "braidmig"
 // schema is braid's tables. Each statement is idempotent, so Migrate can run
 // on every start. Tables go in the connection's current schema, as eddy's do.
 const schema = `
+-- Versions come from one sequence, so they never repeat: an instance deleted
+-- and created again does not start over at a version a watcher has seen.
+CREATE SEQUENCE IF NOT EXISTS braid_version;
+
 CREATE TABLE IF NOT EXISTS braid_instance (
     id                  text PRIMARY KEY CHECK (id <> ''),
     generation          bigint NOT NULL DEFAULT 1,
     observed_generation bigint NOT NULL DEFAULT 0,
     phase               text NOT NULL DEFAULT 'waiting',
     deleting            boolean NOT NULL DEFAULT false,
-    version             bigint NOT NULL DEFAULT 1,
+    version             bigint NOT NULL DEFAULT nextval('braid_version'),
     created_at          timestamptz NOT NULL DEFAULT now(),
     updated_at          timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE braid_instance ALTER COLUMN version SET DEFAULT nextval('braid_version');
 CREATE INDEX IF NOT EXISTS braid_instance_updated_at ON braid_instance (updated_at);
 
 -- instance is '' for a shared node.

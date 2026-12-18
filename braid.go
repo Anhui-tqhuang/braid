@@ -24,6 +24,10 @@ var (
 	ErrSharedReleased = errors.New("braid: shared node has been released")
 )
 
+// MaxInstanceLen is the longest instance id Apply accepts, in bytes. An id
+// travels as a NOTIFY payload, which Postgres limits to 8000 bytes.
+const MaxInstanceLen = 1000
+
 // Defaults for the options below.
 const (
 	DefaultResync    = 10 * time.Minute
@@ -130,6 +134,9 @@ func kindOpts(s []eddy.SchedulingOption) []eddy.KindOption {
 func (b *Braid) Apply(ctx context.Context, s eddy.Session, instance string, d Desired) (int64, error) {
 	if instance == "" {
 		return 0, invalid("empty instance id")
+	}
+	if len(instance) > MaxInstanceLen {
+		return 0, invalid("instance id longer than %d bytes", MaxInstanceLen)
 	}
 	if err := b.reg.validate(d); err != nil {
 		return 0, err
