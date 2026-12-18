@@ -129,6 +129,7 @@ func (machines) Ensure(ctx context.Context, r braid.NodeRequest) (braid.Result, 
 - **Removing** goes the other way: a node goes once no edge joins it and nothing references it.
 - **Specs are compared by their JSON value.** Key order and spacing don't count as a change.
 - **Changing an edge's nodes** removes one edge and adds another, since an edge is identified by its kind and its two nodes. Changing a reference keeps the element and ensures it again with the new input.
+- **A moved element lets go of the old target only once it has moved.** Until it is ensured with its new references, the nodes it referenced before stay held: one `Apply` can move a machine to another network and drop the old network, and the old network is deleted only after the machine is off it.
 - **Cycles** between kinds are rejected by `New`, and a kind cannot reference its own kind, so references between nodes cannot form a cycle.
 - **Drift.** Every ready node is read through its driver every `WithReadEvery` (10 minutes by default). A node that reports `ErrGone` is ensured again.
 

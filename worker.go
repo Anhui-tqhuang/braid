@@ -109,19 +109,20 @@ func (b *Braid) planInput(ctx context.Context, tx *eddy.Tx, instance string, del
 	rows, err := tx.Query(ctx, `
 		SELECT id, kind, false, NOT removed, braid_node_hash(id) <> applied_hash, state,
 			$2::float8 > 0 AND (read_at IS NULL OR read_at < now() - make_interval(secs => $2::float8)),
-			ARRAY(SELECT target FROM braid_node_ref WHERE node = id ORDER BY role)
+			ARRAY(SELECT target FROM braid_node_ref WHERE node = id AND NOT stale ORDER BY role),
+			ARRAY(SELECT target FROM braid_node_ref WHERE node = id AND stale ORDER BY target)
 		FROM braid_node WHERE instance = $1 AND instance <> ''
 		UNION ALL
 		SELECT n.id, n.kind, true, u.wanted, braid_node_hash(n.id) <> n.applied_hash, n.state,
 			$2::float8 > 0 AND (n.read_at IS NULL OR n.read_at < now() - make_interval(secs => $2::float8)),
-			'{}'::bigint[]
+			'{}'::bigint[], '{}'::bigint[]
 		FROM braid_node_use u JOIN braid_node n ON n.id = u.node WHERE u.instance = $1`, instance, readEvery)
 	if err != nil {
 		return in, nil, err
 	}
 	in.Nodes, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (pNode, error) {
 		var n pNode
-		err := r.Scan(&n.ID, &n.Kind, &n.Shared, &n.Want, &n.Dirty, &n.State, &n.ReadDue, &n.Refs)
+		err := r.Scan(&n.ID, &n.Kind, &n.Shared, &n.Want, &n.Dirty, &n.State, &n.ReadDue, &n.Refs, &n.Holds)
 		return n, err
 	})
 	if err != nil {
@@ -131,14 +132,15 @@ func (b *Braid) planInput(ctx context.Context, tx *eddy.Tx, instance string, del
 		kinds[n.ID] = n.Kind
 	}
 	rows, err = tx.Query(ctx, `SELECT id, kind, from_node, to_node, NOT removed, braid_edge_hash(id) <> applied_hash, state,
-			ARRAY(SELECT target FROM braid_edge_ref WHERE edge = id ORDER BY role)
+			ARRAY(SELECT target FROM braid_edge_ref WHERE edge = id AND NOT stale ORDER BY role),
+			ARRAY(SELECT target FROM braid_edge_ref WHERE edge = id AND stale ORDER BY target)
 		FROM braid_edge WHERE instance = $1`, instance)
 	if err != nil {
 		return in, nil, err
 	}
 	in.Edges, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (pEdge, error) {
 		var e pEdge
-		err := r.Scan(&e.ID, &e.Kind, &e.From, &e.To, &e.Want, &e.Dirty, &e.State, &e.Refs)
+		err := r.Scan(&e.ID, &e.Kind, &e.From, &e.To, &e.Want, &e.Dirty, &e.State, &e.Refs, &e.Holds)
 		return e, err
 	})
 	if err != nil {
@@ -279,7 +281,7 @@ func (b *Braid) loadNode(ctx context.Context, id int64) (nodeRow, error) {
 // of them are settled. table and col name the element's reference table.
 func (b *Braid) inputs(ctx context.Context, table, col string, id int64) (map[string]Input, bool, error) {
 	rows, err := b.db.Query(ctx, `SELECT r.role, t.kind, t.name, t.outputs, `+settledSQL+`
-		FROM `+table+` r JOIN braid_node t ON t.id = r.target WHERE r.`+col+` = $1`, id)
+		FROM `+table+` r JOIN braid_node t ON t.id = r.target WHERE r.`+col+` = $1 AND NOT r.stale`, id)
 	if err != nil {
 		return nil, false, err
 	}
@@ -481,6 +483,17 @@ func (b *Braid) recordResult(ctx context.Context, table string, id int64, instan
 		}
 		if err != nil {
 			return fmt.Errorf("braid: record result of %s %d: %w", table, id, err)
+		}
+		if derr == nil {
+			// Ensured with its current references: let go of the old ones.
+			refTable, col := "braid_node_ref", "node"
+			if table == "braid_edge" {
+				refTable, col = "braid_edge_ref", "edge"
+			}
+			if _, err := tx.Exec(ctx, `DELETE FROM `+refTable+` WHERE `+col+` = $1 AND stale
+				AND `+table+`_hash($1) = $2`, id, used); err != nil {
+				return fmt.Errorf("braid: release old references of %s %d: %w", table, id, err)
+			}
 		}
 		// Readiness changes only on success; the rest is news for watchers.
 		return b.changedElement(ctx, tx, id, instance, derr == nil)

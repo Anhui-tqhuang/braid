@@ -87,15 +87,28 @@ func replaceRefs(ctx context.Context, tx *eddy.Tx, table, col string, owners, rO
 	if len(owners) == 0 {
 		return nil
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE `+col+` = ANY($1)`, owners); err != nil {
-		return fmt.Errorf("write references: %w", err)
+	ownerTable := "braid_node"
+	if col == "edge" {
+		ownerTable = "braid_edge"
 	}
-	if len(rOwner) == 0 {
-		return nil
+	stmts := []struct {
+		sql  string
+		args []any
+	}{
+		// What each owner referenced becomes stale ...
+		{`UPDATE ` + table + ` SET stale = true WHERE ` + col + ` = ANY($1) AND NOT stale`, []any{owners}},
+		// ... unless it is declared again.
+		{`INSERT INTO ` + table + ` (` + col + `, role, target)
+			SELECT * FROM unnest($1::bigint[], $2::text[], $3::bigint[])
+			ON CONFLICT (` + col + `, role, target) DO UPDATE SET stale = false`, []any{rOwner, rRole, rTarget}},
+		// An owner never ensured has used nothing, so it holds nothing.
+		{`DELETE FROM ` + table + ` r USING ` + ownerTable + ` o
+			WHERE r.` + col + ` = o.id AND r.stale AND o.applied_hash = '' AND o.id = ANY($1)`, []any{owners}},
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO `+table+` (`+col+`, role, target)
-		SELECT * FROM unnest($1::bigint[], $2::text[], $3::bigint[])`, rOwner, rRole, rTarget); err != nil {
-		return fmt.Errorf("write references: %w", err)
+	for _, st := range stmts {
+		if _, err := tx.Exec(ctx, st.sql, st.args...); err != nil {
+			return fmt.Errorf("write references: %w", err)
+		}
 	}
 	return nil
 }
@@ -347,7 +360,7 @@ func loadRefs(ctx context.Context, q eddy.Querier, ids []string, states []State,
 	rows, err := q.Query(ctx, `
 		SELECT n.instance, false, n.kind, n.name, '', '', '', '', r.role, t.kind, t.name
 		FROM braid_node_ref r JOIN braid_node n ON n.id = r.node JOIN braid_node t ON t.id = r.target
-		WHERE n.instance = ANY($1::text[]) AND n.instance <> ''
+		WHERE n.instance = ANY($1::text[]) AND n.instance <> '' AND NOT r.stale
 		UNION ALL
 		SELECT e.instance, true, e.kind, '', f.kind, f.name, t.kind, t.name, r.role, x.kind, x.name
 		FROM braid_edge_ref r
@@ -355,7 +368,7 @@ func loadRefs(ctx context.Context, q eddy.Querier, ids []string, states []State,
 		JOIN braid_node f ON f.id = e.from_node
 		JOIN braid_node t ON t.id = e.to_node
 		JOIN braid_node x ON x.id = r.target
-		WHERE e.instance = ANY($1::text[])`, ids)
+		WHERE e.instance = ANY($1::text[]) AND NOT r.stale`, ids)
 	if err != nil {
 		return fmt.Errorf("read references: %w", err)
 	}

@@ -355,3 +355,41 @@ func TestController_edgeReferences(t *testing.T) {
 	await(t, watcher, "i1", func(s State) bool { return s.Caught() && len(s.Edges) == 0 && len(s.Nodes) == 3 })
 	before(t, w.drain(), "remove "+mountKey, "delete key/k")
 }
+
+func TestController_movedNodeLetsGoOfItsOldReferenceOnlyOnceMoved(t *testing.T) {
+	ctx := context.Background()
+	w := newWorld()
+	b := testBraid(t, worldRegistry(t, w))
+	watcher := watch(t, b, Filter{})
+	runController(t, b)
+	netB := Node{Kind: "net", Name: "b"}
+	if _, err := b.Apply(ctx, b.db, "i1", Desired{Nodes: []Node{netA, netB, vmA}}); err != nil {
+		t.Fatal(err)
+	}
+	await(t, watcher, "i1", caught)
+	w.drain()
+
+	// One Apply moves the vm to net/b and drops net/n, which it was in.
+	vm := vmA
+	vm.Refs = map[string]NodeKey{"network": netB.Key()}
+	gen, err := b.Apply(ctx, b.db, "i1", Desired{Nodes: []Node{netB, vm}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := await(t, watcher, "i1", func(s State) bool {
+		return s.Caught() && s.ObservedGeneration == gen && len(s.Nodes) == 2
+	})
+	if calls := w.drain(); !slices.Equal(calls, []string{"ensure " + vmKey, "delete " + netKey}) {
+		t.Fatalf("calls = %v, want the vm moved before its old network is deleted", calls)
+	}
+	if got := nodeStatus(t, s, vm.Key()).Refs; got["network"] != netB.Key() || len(got) != 1 {
+		t.Fatalf("vm refs = %v", got)
+	}
+	var held int
+	if err := b.db.QueryRow(ctx, "SELECT count(*) FROM braid_node_ref WHERE stale").Scan(&held); err != nil {
+		t.Fatal(err)
+	}
+	if held != 0 {
+		t.Fatalf("%d old references still held after the move", held)
+	}
+}

@@ -43,6 +43,7 @@ var (
 	edgeUnwanted = func(p *pEdge) { p.Want = false }
 	refs         = func(ids ...int64) func(*pNode) { return func(p *pNode) { p.Refs = ids } }
 	edgeRefs     = func(ids ...int64) func(*pEdge) { return func(p *pEdge) { p.Refs = ids } }
+	holds        = func(ids ...int64) func(*pNode) { return func(p *pNode) { p.Holds = ids } }
 )
 
 func TestPlan(t *testing.T) {
@@ -188,6 +189,15 @@ func TestPlan(t *testing.T) {
 				Nodes: []pNode{n(netID, "net", StateReady, unwanted), n(net2ID, "net", StateReady), n(vmID, "vm", StateReady, refs(net2ID))},
 			},
 			want: plan{RemoveNodes: []int64{netID}, Phase: PhaseChanging},
+		},
+		{
+			name: "old_reference_holds_its_target_until_the_node_is_ensured_again",
+			in: planInput{
+				// vm moved from net to net2 and net was dropped: vm must be
+				// ensured with net2 before net can go.
+				Nodes: []pNode{n(netID, "net", StateReady, unwanted), n(net2ID, "net", StateReady), n(vmID, "vm", StateReady, dirty, refs(net2ID), holds(netID))},
+			},
+			want: plan{EnsureNodes: []int64{vmID}, Phase: PhaseChanging},
 		},
 		{
 			name: "edge_waits_for_the_node_it_references",

@@ -51,6 +51,9 @@ type pNode struct {
 	State   ElementState
 	ReadDue bool    // settled, and not read for a while
 	Refs    []int64 // the nodes it references
+	// Holds are nodes it referenced before its last change and may still
+	// use until it is ensured again: they cannot be removed yet.
+	Holds []int64
 }
 
 // pEdge is one edge as the planner sees it.
@@ -62,6 +65,7 @@ type pEdge struct {
 	Dirty    bool
 	State    ElementState
 	Refs     []int64 // the nodes it references, beside its two ends
+	Holds    []int64 // nodes it referenced before its last change
 }
 
 type planInput struct {
@@ -175,15 +179,16 @@ func allSettled(byID map[int64]pNode, ids []int64) bool {
 }
 
 // hasDependents reports whether anything still present waits for node id:
-// an edge joining or referencing it, or a node referencing it.
+// an edge joining it, or a node or edge referencing it now or holding it
+// from before its last change.
 func hasDependents(id int64, nodes []pNode, edges []pEdge) bool {
 	for _, ed := range edges {
-		if ed.From == id || ed.To == id || slices.Contains(ed.Refs, id) {
+		if ed.From == id || ed.To == id || slices.Contains(ed.Refs, id) || slices.Contains(ed.Holds, id) {
 			return true
 		}
 	}
 	for _, other := range nodes {
-		if slices.Contains(other.Refs, id) {
+		if slices.Contains(other.Refs, id) || slices.Contains(other.Holds, id) {
 			return true
 		}
 	}

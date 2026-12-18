@@ -72,12 +72,16 @@ CREATE TABLE IF NOT EXISTS braid_edge (
 CREATE INDEX IF NOT EXISTS braid_edge_from ON braid_edge (from_node);
 CREATE INDEX IF NOT EXISTS braid_edge_to ON braid_edge (to_node);
 
--- References, by role, from a node or an edge to the nodes it needs.
+-- References, by role, from a node or an edge to the nodes it needs. A stale
+-- reference is one the owner had before its last change: it is no longer an
+-- input, but it holds its target until the owner is ensured again, so a
+-- moved node is moved before what it moved away from can be deleted.
 CREATE TABLE IF NOT EXISTS braid_node_ref (
     node   bigint NOT NULL REFERENCES braid_node (id) ON DELETE CASCADE,
     role   text NOT NULL,
     target bigint NOT NULL REFERENCES braid_node (id),
-    PRIMARY KEY (node, role)
+    stale  boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (node, role, target)
 );
 CREATE INDEX IF NOT EXISTS braid_node_ref_target ON braid_node_ref (target);
 
@@ -85,7 +89,8 @@ CREATE TABLE IF NOT EXISTS braid_edge_ref (
     edge   bigint NOT NULL REFERENCES braid_edge (id) ON DELETE CASCADE,
     role   text NOT NULL,
     target bigint NOT NULL REFERENCES braid_node (id),
-    PRIMARY KEY (edge, role)
+    stale  boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (edge, role, target)
 );
 CREATE INDEX IF NOT EXISTS braid_edge_ref_target ON braid_edge_ref (target);
 
@@ -98,7 +103,7 @@ LANGUAGE sql STABLE AS $$
     SELECT md5(n.spec_hash || coalesce((
         SELECT string_agg(r.role || '=' || t.id || ':' || coalesce(t.outputs::text, ''), ',' ORDER BY r.role)
         FROM braid_node_ref r JOIN braid_node t ON t.id = r.target
-        WHERE r.node = n.id), ''))
+        WHERE r.node = n.id AND NOT r.stale), ''))
     FROM braid_node n WHERE n.id = node_id
 $$;
 
@@ -110,7 +115,7 @@ LANGUAGE sql STABLE AS $$
         || coalesce((
             SELECT string_agg(r.role || '=' || x.id || ':' || coalesce(x.outputs::text, ''), ',' ORDER BY r.role)
             FROM braid_edge_ref r JOIN braid_node x ON x.id = r.target
-            WHERE r.edge = e.id), ''))
+            WHERE r.edge = e.id AND NOT r.stale), ''))
     FROM braid_edge e
     JOIN braid_node f ON f.id = e.from_node
     JOIN braid_node t ON t.id = e.to_node
