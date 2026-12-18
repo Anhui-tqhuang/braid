@@ -71,6 +71,51 @@ CREATE TABLE IF NOT EXISTS braid_edge (
 );
 CREATE INDEX IF NOT EXISTS braid_edge_from ON braid_edge (from_node);
 CREATE INDEX IF NOT EXISTS braid_edge_to ON braid_edge (to_node);
+
+-- References, by role, from a node or an edge to the nodes it needs.
+CREATE TABLE IF NOT EXISTS braid_node_ref (
+    node   bigint NOT NULL REFERENCES braid_node (id) ON DELETE CASCADE,
+    role   text NOT NULL,
+    target bigint NOT NULL REFERENCES braid_node (id),
+    PRIMARY KEY (node, role)
+);
+CREATE INDEX IF NOT EXISTS braid_node_ref_target ON braid_node_ref (target);
+
+CREATE TABLE IF NOT EXISTS braid_edge_ref (
+    edge   bigint NOT NULL REFERENCES braid_edge (id) ON DELETE CASCADE,
+    role   text NOT NULL,
+    target bigint NOT NULL REFERENCES braid_node (id),
+    PRIMARY KEY (edge, role)
+);
+CREATE INDEX IF NOT EXISTS braid_edge_ref_target ON braid_edge_ref (target);
+
+-- What a node or edge should be ensured with: its spec and the current
+-- outputs of every node it references (for an edge, its two nodes too). An
+-- element whose applied_hash differs is ensured again, so a change to a
+-- referenced node's outputs reaches the elements that use them.
+CREATE OR REPLACE FUNCTION braid_node_hash(node_id bigint) RETURNS text
+LANGUAGE sql STABLE AS $$
+    SELECT md5(n.spec_hash || coalesce((
+        SELECT string_agg(r.role || '=' || t.id || ':' || coalesce(t.outputs::text, ''), ',' ORDER BY r.role)
+        FROM braid_node_ref r JOIN braid_node t ON t.id = r.target
+        WHERE r.node = n.id), ''))
+    FROM braid_node n WHERE n.id = node_id
+$$;
+
+CREATE OR REPLACE FUNCTION braid_edge_hash(edge_id bigint) RETURNS text
+LANGUAGE sql STABLE AS $$
+    SELECT md5(e.spec_hash
+        || ',from=' || f.id || ':' || coalesce(f.outputs::text, '')
+        || ',to=' || t.id || ':' || coalesce(t.outputs::text, '')
+        || coalesce((
+            SELECT string_agg(r.role || '=' || x.id || ':' || coalesce(x.outputs::text, ''), ',' ORDER BY r.role)
+            FROM braid_edge_ref r JOIN braid_node x ON x.id = r.target
+            WHERE r.edge = e.id), ''))
+    FROM braid_edge e
+    JOIN braid_node f ON f.id = e.from_node
+    JOIN braid_node t ON t.id = e.to_node
+    WHERE e.id = edge_id
+$$;
 `
 
 // Migrate creates braid's tables in pool's current schema if they do not

@@ -16,9 +16,16 @@ type Result struct {
 	// the provider's own state.
 	Status json.RawMessage `json:"status,omitempty"`
 	// Outputs are values other drivers need, such as an identifier or an
-	// address. A node's outputs reach the drivers of the nodes that depend
-	// on it and of the edges that join it.
+	// address. A node's outputs reach the drivers of the elements that
+	// reference it and of the edges that join it, as Inputs, and those
+	// elements are ensured again when the outputs change.
 	Outputs json.RawMessage `json:"outputs,omitempty"`
+}
+
+// Input is a node an element references, as its driver sees it.
+type Input struct {
+	Key     NodeKey
+	Outputs json.RawMessage
 }
 
 // NodeRequest is what a NodeDriver is asked to act on.
@@ -29,9 +36,9 @@ type NodeRequest struct {
 	Spec     json.RawMessage
 	// Last is what the driver returned the last time it succeeded.
 	Last Result
-	// Inputs are the outputs of the nodes this node depends on (see After).
-	// Shared nodes get none.
-	Inputs map[NodeKey]json.RawMessage
+	// Inputs are the nodes this node references, by role (see Ref), with
+	// their outputs. Shared nodes have none.
+	Inputs map[string]Input
 }
 
 // EdgeRequest is what an EdgeDriver is asked to act on.
@@ -40,10 +47,11 @@ type EdgeRequest struct {
 	Kind     string
 	From, To NodeKey
 	Spec     json.RawMessage
-	// FromOutputs and ToOutputs are the outputs of the two nodes the edge
-	// joins.
-	FromOutputs, ToOutputs json.RawMessage
-	Last                   Result
+	// Inputs are the edge's two nodes, as Inputs[RoleFrom] and
+	// Inputs[RoleTo], and the nodes it references by role (see Ref), with
+	// their outputs.
+	Inputs map[string]Input
+	Last   Result
 }
 
 // NodeDriver makes one kind of node real. Every method must be idempotent:

@@ -37,7 +37,7 @@ func Example() {
 	reg := braid.NewRegistry()
 	for _, err := range []error{
 		reg.Node("network", driver{}),
-		reg.Node("machine", driver{}, braid.After("network")),
+		reg.Node("machine", driver{}, braid.Ref("network", "network")),
 		reg.Node("volume", driver{}, braid.Scheduling(eddy.MaxWorkers(4), eddy.Timeout(5*time.Minute))),
 		reg.Edge("attached", "machine", "volume", attacher{}),
 	} {
@@ -58,12 +58,14 @@ func Example() {
 	}
 
 	// API side.
+	network := braid.NodeKey{Kind: "network", Name: "net"}
 	machine := braid.NodeKey{Kind: "machine", Name: "web-1"}
 	volume := braid.NodeKey{Kind: "volume", Name: "data"}
 	if _, err := b.Apply(ctx, db, "acme/web", braid.Desired{
 		Nodes: []braid.Node{
-			{Kind: "network", Name: "net", Spec: json.RawMessage(`{"cidr":"10.0.0.0/16"}`)},
-			{Kind: machine.Kind, Name: machine.Name, Spec: json.RawMessage(`{"size":"m"}`)},
+			{Kind: network.Kind, Name: network.Name, Spec: json.RawMessage(`{"cidr":"10.0.0.0/16"}`)},
+			{Kind: machine.Kind, Name: machine.Name, Spec: json.RawMessage(`{"size":"m"}`),
+				Refs: map[string]braid.NodeKey{"network": network}}, // its driver reads r.Inputs["network"]
 			{Kind: volume.Kind, Name: volume.Name, Spec: json.RawMessage(`{"gb":100}`)},
 		},
 		Edges: []braid.Edge{{Kind: "attached", From: machine, To: volume}},

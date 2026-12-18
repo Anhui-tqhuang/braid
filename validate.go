@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 )
 
 // ErrInvalid is wrapped by every error Apply returns for a desired state
@@ -33,6 +35,18 @@ func (c *compiled) validate(d Desired) error {
 			return invalid("node %s: spec is not valid JSON", n.Key())
 		}
 	}
+	for _, n := range d.Nodes {
+		name := "node " + n.Key().String()
+		if n.Shared && len(n.Refs) > 0 {
+			return invalid("%s: a shared node cannot have references", name)
+		}
+		if n.Shared {
+			continue
+		}
+		if err := checkRefs(name, c.nodes[n.Kind].refs, n.Refs, declared); err != nil {
+			return err
+		}
+	}
 	type edgeID struct {
 		kind     string
 		from, to NodeKey
@@ -59,6 +73,32 @@ func (c *compiled) validate(d Desired) error {
 		seen[id] = true
 		if !validSpec(e.Spec) {
 			return invalid("%s: spec is not valid JSON", name)
+		}
+		if err := checkRefs(name, ek.refs, e.Refs, declared); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkRefs checks an element's references against the roles its kind
+// declares: every role given, no other, each to a declared node of the
+// declared kind.
+func checkRefs(name string, roles map[string]string, refs map[string]NodeKey, declared map[NodeKey]bool) error {
+	for _, role := range slices.Sorted(maps.Keys(roles)) {
+		target, ok := refs[role]
+		switch {
+		case !ok:
+			return invalid("%s: missing reference %q", name, role)
+		case target.Kind != roles[role]:
+			return invalid("%s: reference %q must be a %s, not %s", name, role, roles[role], target)
+		case !declared[target]:
+			return invalid("%s: reference %q: node %s is not declared", name, role, target)
+		}
+	}
+	for _, role := range slices.Sorted(maps.Keys(refs)) {
+		if _, ok := roles[role]; !ok {
+			return invalid("%s: unknown role %q", name, role)
 		}
 	}
 	return nil

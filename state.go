@@ -27,6 +27,7 @@ type NodeStatus struct {
 	Key    NodeKey
 	Shared bool
 	Spec   json.RawMessage
+	Refs   map[string]NodeKey
 	State  ElementState
 	// Removed: no longer desired (or, for a shared node, no longer used by
 	// this instance); it stays listed until it is gone.
@@ -41,6 +42,7 @@ type EdgeStatus struct {
 	Kind      string
 	From, To  NodeKey
 	Spec      json.RawMessage
+	Refs      map[string]NodeKey
 	State     ElementState
 	Removed   bool
 	Result    Result

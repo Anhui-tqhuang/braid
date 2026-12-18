@@ -10,7 +10,7 @@ import (
 
 var (
 	netA  = Node{Kind: "net", Name: "n", Spec: spec(`{"cidr":"10.0.0.0/16"}`)}
-	vmA   = Node{Kind: "vm", Name: "a", Spec: spec(`{"size": 1, "image": "x"}`)}
+	vmA   = Node{Kind: "vm", Name: "a", Spec: spec(`{"size": 1, "image": "x"}`), Refs: map[string]NodeKey{"network": netA.Key()}}
 	diskA = Node{Kind: "disk", Name: "d"}
 	attA  = Edge{Kind: "attach", From: vmA.Key(), To: diskA.Key()}
 	fullA = Desired{Nodes: []Node{netA, vmA, diskA}, Edges: []Edge{attA}}
@@ -56,7 +56,7 @@ func TestApply_again_bumpsGenerationAndMarksDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Pretend the drivers finished.
-	if _, err := b.db.Exec(ctx, "UPDATE braid_node SET state = 'ready', applied_hash = spec_hash"); err != nil {
+	if _, err := b.db.Exec(ctx, "UPDATE braid_node SET state = 'ready', applied_hash = braid_node_hash(id)"); err != nil {
 		t.Fatal(err)
 	}
 	vmB := vmA

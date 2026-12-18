@@ -17,7 +17,7 @@ import (
 type world struct {
 	mu      sync.Mutex
 	exists  map[string]json.RawMessage // key -> spec
-	inputs  map[string]map[NodeKey]json.RawMessage
+	inputs  map[string]map[string]Input // element key -> what its driver last got
 	fail    map[string]error // next Ensure of key returns this, then it is cleared unless sticky
 	sticky  map[string]bool
 	pending map[string]int // Ensure of key returns Pending this many more times
@@ -27,7 +27,7 @@ type world struct {
 func newWorld() *world {
 	return &world{
 		exists:  map[string]json.RawMessage{},
-		inputs:  map[string]map[NodeKey]json.RawMessage{},
+		inputs:  map[string]map[string]Input{},
 		fail:    map[string]error{},
 		sticky:  map[string]bool{},
 		pending: map[string]int{},
@@ -67,7 +67,7 @@ func (w *world) pendFor(key string, times int) {
 	w.pending[key] = times
 }
 
-func (w *world) inputsOf(key string) map[NodeKey]json.RawMessage {
+func (w *world) inputsOf(key string) map[string]Input {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.inputs[key]
@@ -91,7 +91,9 @@ func (w *world) ensure(key string, spec json.RawMessage) (Result, error) {
 	}
 	w.exists[key] = spec
 	w.report("ensure " + key)
-	out, _ := json.Marshal(map[string]string{"id": key})
+	// Outputs carry the spec, so a new spec means new outputs for whatever
+	// references this element.
+	out, _ := json.Marshal(map[string]any{"id": key, "spec": specOrNull(spec)})
 	return Result{Status: json.RawMessage(`{"ok":true}`), Outputs: out}, nil
 }
 
@@ -144,10 +146,14 @@ func edgeKey(kind string, from, to NodeKey) string {
 }
 
 func (f fakeEdge) Ensure(_ context.Context, r EdgeRequest) (Result, error) {
-	if len(r.FromOutputs) == 0 || len(r.ToOutputs) == 0 {
+	if len(r.Inputs[RoleFrom].Outputs) == 0 || len(r.Inputs[RoleTo].Outputs) == 0 {
 		return Result{}, Permanent(errors.New("edge ensured before its nodes have outputs"))
 	}
-	return f.w.ensure(edgeKey(r.Kind, r.From, r.To), r.Spec)
+	key := edgeKey(r.Kind, r.From, r.To)
+	f.w.mu.Lock()
+	f.w.inputs[key] = r.Inputs
+	f.w.mu.Unlock()
+	return f.w.ensure(key, r.Spec)
 }
 
 func (f fakeEdge) Remove(_ context.Context, r EdgeRequest) error {
@@ -155,14 +161,26 @@ func (f fakeEdge) Remove(_ context.Context, r EdgeRequest) error {
 	return nil
 }
 
+// outputID returns the "id" a fake driver put in its outputs.
+func outputID(t *testing.T, out json.RawMessage) string {
+	t.Helper()
+	var v struct{ ID string }
+	if err := json.Unmarshal(out, &v); err != nil {
+		t.Fatalf("outputs %s: %v", out, err)
+	}
+	return v.ID
+}
+
 // worldRegistry is testRegistry with drivers that act on w.
 func worldRegistry(t *testing.T, w *world) *Registry {
 	t.Helper()
 	r := NewRegistry()
 	must(t, r.Node("net", fakeNode{w}))
-	must(t, r.Node("vm", fakeNode{w}, After("net")))
+	must(t, r.Node("vm", fakeNode{w}, Ref("network", "net")))
 	must(t, r.Node("disk", fakeNode{w}))
+	must(t, r.Node("key", fakeNode{w}))
 	must(t, r.Edge("attach", "vm", "disk", fakeEdge{w}))
+	must(t, r.Edge("mount", "vm", "disk", fakeEdge{w}, Ref("key", "key")))
 	return r
 }
 

@@ -78,15 +78,18 @@ func testBraid(t *testing.T, reg *Registry, opts ...Option) *Braid {
 	return b
 }
 
-// testRegistry is net <- vm, disk, and attach (vm -> disk), all with no-op
-// drivers.
+// testRegistry is net, vm (referencing a net as "network"), disk, key,
+// attach (vm -> disk) and mount (vm -> disk, referencing a key), all with
+// no-op drivers.
 func testRegistry(t *testing.T) *Registry {
 	t.Helper()
 	r := NewRegistry()
 	must(t, r.Node("net", nopNode{}))
-	must(t, r.Node("vm", nopNode{}, After("net")))
+	must(t, r.Node("vm", nopNode{}, Ref("network", "net")))
 	must(t, r.Node("disk", nopNode{}))
+	must(t, r.Node("key", nopNode{}))
 	must(t, r.Edge("attach", "vm", "disk", nopEdge{}))
+	must(t, r.Edge("mount", "vm", "disk", nopEdge{}, Ref("key", "key")))
 	return r
 }
 

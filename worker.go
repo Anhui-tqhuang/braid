@@ -72,7 +72,7 @@ func (b *Braid) planInstance(ctx context.Context, instance string) error {
 		if err != nil {
 			return fmt.Errorf("braid: plan %s: %w", instance, err)
 		}
-		p := b.reg.plan(in)
+		p := makePlan(in)
 		if p.Done {
 			return finishDelete(ctx, tx, instance)
 		}
@@ -107,19 +107,21 @@ func (b *Braid) planInput(ctx context.Context, tx *eddy.Tx, instance string, del
 	kinds := map[int64]string{}
 	readEvery := b.cfg.readEvery.Seconds()
 	rows, err := tx.Query(ctx, `
-		SELECT id, kind, false, NOT removed, spec_hash <> applied_hash, state,
-			$2::float8 > 0 AND (read_at IS NULL OR read_at < now() - make_interval(secs => $2::float8))
+		SELECT id, kind, false, NOT removed, braid_node_hash(id) <> applied_hash, state,
+			$2::float8 > 0 AND (read_at IS NULL OR read_at < now() - make_interval(secs => $2::float8)),
+			ARRAY(SELECT target FROM braid_node_ref WHERE node = id ORDER BY role)
 		FROM braid_node WHERE instance = $1 AND instance <> ''
 		UNION ALL
-		SELECT n.id, n.kind, true, u.wanted, n.spec_hash <> n.applied_hash, n.state,
-			$2::float8 > 0 AND (n.read_at IS NULL OR n.read_at < now() - make_interval(secs => $2::float8))
+		SELECT n.id, n.kind, true, u.wanted, braid_node_hash(n.id) <> n.applied_hash, n.state,
+			$2::float8 > 0 AND (n.read_at IS NULL OR n.read_at < now() - make_interval(secs => $2::float8)),
+			'{}'::bigint[]
 		FROM braid_node_use u JOIN braid_node n ON n.id = u.node WHERE u.instance = $1`, instance, readEvery)
 	if err != nil {
 		return in, nil, err
 	}
 	in.Nodes, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (pNode, error) {
 		var n pNode
-		err := r.Scan(&n.ID, &n.Kind, &n.Shared, &n.Want, &n.Dirty, &n.State, &n.ReadDue)
+		err := r.Scan(&n.ID, &n.Kind, &n.Shared, &n.Want, &n.Dirty, &n.State, &n.ReadDue, &n.Refs)
 		return n, err
 	})
 	if err != nil {
@@ -128,14 +130,15 @@ func (b *Braid) planInput(ctx context.Context, tx *eddy.Tx, instance string, del
 	for _, n := range in.Nodes {
 		kinds[n.ID] = n.Kind
 	}
-	rows, err = tx.Query(ctx, `SELECT id, kind, from_node, to_node, NOT removed, spec_hash <> applied_hash, state
+	rows, err = tx.Query(ctx, `SELECT id, kind, from_node, to_node, NOT removed, braid_edge_hash(id) <> applied_hash, state,
+			ARRAY(SELECT target FROM braid_edge_ref WHERE edge = id ORDER BY role)
 		FROM braid_edge WHERE instance = $1`, instance)
 	if err != nil {
 		return in, nil, err
 	}
 	in.Edges, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (pEdge, error) {
 		var e pEdge
-		err := r.Scan(&e.ID, &e.Kind, &e.From, &e.To, &e.Want, &e.Dirty, &e.State)
+		err := r.Scan(&e.ID, &e.Kind, &e.From, &e.To, &e.Want, &e.Dirty, &e.State, &e.Refs)
 		return e, err
 	})
 	if err != nil {
@@ -207,13 +210,18 @@ func finishDelete(ctx context.Context, tx *eddy.Tx, instance string) error {
 	return nil
 }
 
+// settledSQL is true for a node t that can be relied on: ready, ensured
+// with its current spec and inputs, and still wanted (a shared node stays
+// usable after ReleaseShared while instances use it).
+const settledSQL = `(t.state = 'ready' AND braid_node_hash(t.id) = t.applied_hash AND (t.instance = '' OR NOT t.removed))`
+
 // nodeRow is a node as its job reads it.
 type nodeRow struct {
 	id                  int64
 	instance            string
 	key                 NodeKey
 	spec                json.RawMessage
-	specHash, applied   string
+	want, applied       string // hash to ensure with; hash last ensured
 	state               ElementState
 	removed             bool
 	last                Result
@@ -221,11 +229,11 @@ type nodeRow struct {
 }
 
 func (n nodeRow) shared() bool  { return n.instance == "" }
-func (n nodeRow) settled() bool { return n.state == StateReady && n.specHash == n.applied }
+func (n nodeRow) settled() bool { return n.state == StateReady && n.want == n.applied }
 
 // runNode is the job of one node: delete it, ensure it, or read it,
 // whichever its row calls for. A job that finds nothing to do (a duplicate,
-// or one whose dependencies changed since it was planned) does nothing; the
+// or one whose references changed since it was planned) does nothing; the
 // planner enqueues it again when it can proceed.
 func (b *Braid) runNode(ctx context.Context, kind string, id int64) error {
 	n, err := b.loadNode(ctx, id)
@@ -253,56 +261,50 @@ func (b *Braid) loadNode(ctx context.Context, id int64) (nodeRow, error) {
 	var n nodeRow
 	var status, outputs []byte
 	err := b.db.QueryRow(ctx, `
-		SELECT n.id, n.instance, n.kind, n.name, n.spec, n.spec_hash, n.applied_hash, n.state, n.removed,
+		SELECT n.id, n.instance, n.kind, n.name, n.spec, braid_node_hash(n.id), n.applied_hash, n.state, n.removed,
 			n.status, n.outputs,
 			$2::float8 > 0 AND (n.read_at IS NULL OR n.read_at < now() - make_interval(secs => $2::float8)),
-			CASE WHEN n.instance = ''
-				THEN EXISTS (SELECT 1 FROM braid_node_use u WHERE u.node = n.id)
-				ELSE EXISTS (SELECT 1 FROM braid_edge e WHERE e.from_node = n.id OR e.to_node = n.id)
-			END
+			EXISTS (SELECT 1 FROM braid_node_use u WHERE u.node = n.id)
+			OR EXISTS (SELECT 1 FROM braid_node_ref r WHERE r.target = n.id)
+			OR EXISTS (SELECT 1 FROM braid_edge_ref r WHERE r.target = n.id)
+			OR EXISTS (SELECT 1 FROM braid_edge e WHERE e.from_node = n.id OR e.to_node = n.id)
 		FROM braid_node n WHERE n.id = $1`, id, b.cfg.readEvery.Seconds()).Scan(
-		&n.id, &n.instance, &n.key.Kind, &n.key.Name, &n.spec, &n.specHash, &n.applied, &n.state, &n.removed,
+		&n.id, &n.instance, &n.key.Kind, &n.key.Name, &n.spec, &n.want, &n.applied, &n.state, &n.removed,
 		&status, &outputs, &n.readDue, &n.dependents)
 	n.last = Result{Status: raw(status), Outputs: raw(outputs)}
 	return n, err
 }
 
-// inputs returns the outputs of the nodes n depends on, and whether all of
-// them are settled.
-func (b *Braid) inputs(ctx context.Context, n nodeRow) (map[NodeKey]json.RawMessage, bool, error) {
-	deps := b.reg.nodes[n.key.Kind].deps.sorted()
-	if n.shared() || len(deps) == 0 {
-		return nil, true, nil
-	}
-	rows, err := b.db.Query(ctx, `
-		SELECT kind, name, outputs, state = 'ready' AND spec_hash = applied_hash AND NOT removed
-		FROM braid_node WHERE instance = $1 AND kind = ANY($2)
-		UNION ALL
-		SELECT n.kind, n.name, n.outputs, n.state = 'ready' AND n.spec_hash = n.applied_hash AND u.wanted
-		FROM braid_node_use u JOIN braid_node n ON n.id = u.node WHERE u.instance = $1 AND n.kind = ANY($2)`,
-		n.instance, deps)
+// inputs returns the nodes an element references, by role, and whether all
+// of them are settled. table and col name the element's reference table.
+func (b *Braid) inputs(ctx context.Context, table, col string, id int64) (map[string]Input, bool, error) {
+	rows, err := b.db.Query(ctx, `SELECT r.role, t.kind, t.name, t.outputs, `+settledSQL+`
+		FROM `+table+` r JOIN braid_node t ON t.id = r.target WHERE r.`+col+` = $1`, id)
 	if err != nil {
 		return nil, false, err
 	}
 	defer rows.Close()
-	in := map[NodeKey]json.RawMessage{}
+	in := map[string]Input{}
+	ready := true
 	for rows.Next() {
+		var role string
 		var k NodeKey
 		var out []byte
 		var ok bool
-		if err := rows.Scan(&k.Kind, &k.Name, &out, &ok); err != nil {
+		if err := rows.Scan(&role, &k.Kind, &k.Name, &out, &ok); err != nil {
 			return nil, false, err
 		}
-		if !ok {
-			return nil, false, nil
-		}
-		in[k] = raw(out)
+		ready = ready && ok
+		in[role] = Input{Key: k, Outputs: raw(out)}
 	}
-	return in, true, rows.Err()
+	if len(in) == 0 {
+		in = nil
+	}
+	return in, ready, rows.Err()
 }
 
 func (b *Braid) ensureNode(ctx context.Context, d NodeDriver, n nodeRow) error {
-	in, ready, err := b.inputs(ctx, n)
+	in, ready, err := b.inputs(ctx, "braid_node_ref", "node", n.id)
 	if err != nil {
 		return fmt.Errorf("braid: node %s: read inputs: %w", n.key, err)
 	}
@@ -310,11 +312,11 @@ func (b *Braid) ensureNode(ctx context.Context, d NodeDriver, n nodeRow) error {
 		return nil
 	}
 	res, derr := d.Ensure(ctx, NodeRequest{Instance: n.instance, Key: n.key, Spec: n.spec, Last: n.last, Inputs: in})
-	return b.recordResult(ctx, "braid_node", n.id, n.instance, n.specHash, res, derr)
+	return b.recordResult(ctx, "braid_node", n.id, n.instance, n.want, res, derr)
 }
 
 func (b *Braid) readNode(ctx context.Context, d NodeDriver, n nodeRow) error {
-	in, _, err := b.inputs(ctx, n)
+	in, _, err := b.inputs(ctx, "braid_node_ref", "node", n.id)
 	if err != nil {
 		return fmt.Errorf("braid: node %s: read inputs: %w", n.key, err)
 	}
@@ -339,21 +341,15 @@ func (b *Braid) readNode(ctx context.Context, d NodeDriver, n nodeRow) error {
 	if string(res.Status) == string(n.last.Status) && string(res.Outputs) == string(n.last.Outputs) {
 		return nil
 	}
-	return b.recordResult(ctx, "braid_node", n.id, n.instance, n.specHash, res, nil)
+	return b.recordResult(ctx, "braid_node", n.id, n.instance, n.want, res, nil)
 }
 
 func (b *Braid) deleteNode(ctx context.Context, d NodeDriver, n nodeRow) error {
 	if n.dependents {
-		return nil // a use (shared) or an edge (instance node) still holds it
-	}
-	if !n.shared() {
-		blocked, err := b.hasDependentNodes(ctx, n)
-		if err != nil || blocked {
-			return err
-		}
+		return nil // a use, a reference or an edge still holds it
 	}
 	if err := d.Delete(ctx, NodeRequest{Instance: n.instance, Key: n.key, Spec: n.spec, Last: n.last}); err != nil {
-		return b.recordResult(ctx, "braid_node", n.id, n.instance, n.specHash, Result{}, err)
+		return b.recordResult(ctx, "braid_node", n.id, n.instance, n.want, Result{}, err)
 	}
 	return b.db.InTx(ctx, func(tx *eddy.Tx) error {
 		tag, err := tx.Exec(ctx, `DELETE FROM braid_node WHERE id = $1 AND removed`, n.id)
@@ -374,84 +370,90 @@ func (b *Braid) deleteNode(ctx context.Context, d NodeDriver, n nodeRow) error {
 	})
 }
 
-// hasDependentNodes reports whether a node of the same instance still
-// waits for n.
-func (b *Braid) hasDependentNodes(ctx context.Context, n nodeRow) (bool, error) {
-	var kinds []string
-	for name, nk := range b.reg.nodes {
-		if nk.deps[n.key.Kind] {
-			kinds = append(kinds, name)
-		}
-	}
-	if len(kinds) == 0 {
-		return false, nil
-	}
-	var blocked bool
-	err := b.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM braid_node WHERE instance = $1 AND kind = ANY($2))`,
-		n.instance, kinds).Scan(&blocked)
-	if err != nil {
-		return false, fmt.Errorf("braid: node %s: check dependents: %w", n.key, err)
-	}
-	return blocked, nil
-}
-
-// edgeRow is an edge as its job reads it.
-type edgeRow struct {
-	id                     int64
-	instance, kind         string
-	from, to               NodeKey
-	spec                   json.RawMessage
-	specHash, applied      string
-	state                  ElementState
-	removed, endsReady     bool
-	fromOutputs, toOutputs json.RawMessage
-	last                   Result
-}
-
+// runEdge is the job of one edge: remove it or ensure it.
 func (b *Braid) runEdge(ctx context.Context, kind string, id int64) error {
-	var e edgeRow
-	var status, outputs, fromOut, toOut []byte
+	var instance, want, applied string
+	var from, to NodeKey
+	var spec json.RawMessage
+	var state ElementState
+	var removed bool
+	var status, outputs []byte
 	err := b.db.QueryRow(ctx, `
-		SELECT e.id, e.instance, e.kind, f.kind, f.name, t.kind, t.name, e.spec, e.spec_hash, e.applied_hash,
-			e.state, e.removed, e.status, e.outputs, f.outputs, t.outputs,
-			f.state = 'ready' AND f.spec_hash = f.applied_hash AND (f.instance = '' OR NOT f.removed)
-			AND t.state = 'ready' AND t.spec_hash = t.applied_hash AND (t.instance = '' OR NOT t.removed)
+		SELECT e.instance, f.kind, f.name, t.kind, t.name, e.spec, braid_edge_hash(e.id), e.applied_hash,
+			e.state, e.removed, e.status, e.outputs
 		FROM braid_edge e
 		JOIN braid_node f ON f.id = e.from_node
 		JOIN braid_node t ON t.id = e.to_node
-		WHERE e.id = $1`, id).Scan(&e.id, &e.instance, &e.kind, &e.from.Kind, &e.from.Name, &e.to.Kind, &e.to.Name,
-		&e.spec, &e.specHash, &e.applied, &e.state, &e.removed, &status, &outputs, &fromOut, &toOut, &e.endsReady)
+		WHERE e.id = $1`, id).Scan(&instance, &from.Kind, &from.Name, &to.Kind, &to.Name,
+		&spec, &want, &applied, &state, &removed, &status, &outputs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("braid: edge %d: %w", id, err)
 	}
-	e.last, e.fromOutputs, e.toOutputs = Result{Status: raw(status), Outputs: raw(outputs)}, raw(fromOut), raw(toOut)
+	in, ready, err := b.edgeInputs(ctx, id)
+	if err != nil {
+		return fmt.Errorf("braid: edge %d: read inputs: %w", id, err)
+	}
 	driver := b.reg.edges[kind].driver
-	req := EdgeRequest{Instance: e.instance, Kind: e.kind, From: e.from, To: e.to, Spec: e.spec,
-		FromOutputs: e.fromOutputs, ToOutputs: e.toOutputs, Last: e.last}
+	req := EdgeRequest{Instance: instance, Kind: kind, From: from, To: to, Spec: spec, Inputs: in,
+		Last: Result{Status: raw(status), Outputs: raw(outputs)}}
 	switch {
-	case e.removed:
+	case removed:
 		if err := driver.Remove(ctx, req); err != nil {
-			return b.recordResult(ctx, "braid_edge", e.id, e.instance, e.specHash, Result{}, err)
+			return b.recordResult(ctx, "braid_edge", id, instance, want, Result{}, err)
 		}
 		return b.db.InTx(ctx, func(tx *eddy.Tx) error {
-			if _, err := tx.Exec(ctx, `DELETE FROM braid_edge WHERE id = $1 AND removed`, e.id); err != nil {
-				return fmt.Errorf("braid: edge %d: remove row: %w", e.id, err)
+			if _, err := tx.Exec(ctx, `DELETE FROM braid_edge WHERE id = $1 AND removed`, id); err != nil {
+				return fmt.Errorf("braid: edge %d: remove row: %w", id, err)
 			}
 			if _, err := tx.Exec(ctx, `UPDATE braid_edge SET applied_hash = '', state = 'pending', updated_at = now()
-				WHERE id = $1`, e.id); err != nil {
-				return fmt.Errorf("braid: edge %d: reset: %w", e.id, err)
+				WHERE id = $1`, id); err != nil {
+				return fmt.Errorf("braid: edge %d: reset: %w", id, err)
 			}
-			return b.changed(ctx, tx, e.instance)
+			return b.changed(ctx, tx, instance)
 		})
-	case e.state == StateReady && e.specHash == e.applied, !e.endsReady:
+	case state == StateReady && want == applied, !ready:
 		return nil
 	default:
 		res, derr := driver.Ensure(ctx, req)
-		return b.recordResult(ctx, "braid_edge", e.id, e.instance, e.specHash, res, derr)
+		return b.recordResult(ctx, "braid_edge", id, instance, want, res, derr)
 	}
+}
+
+// edgeInputs returns an edge's two nodes and the nodes it references, by
+// role, and whether all of them are settled.
+func (b *Braid) edgeInputs(ctx context.Context, id int64) (map[string]Input, bool, error) {
+	in, ready, err := b.inputs(ctx, "braid_edge_ref", "edge", id)
+	if err != nil {
+		return nil, false, err
+	}
+	if in == nil {
+		in = map[string]Input{}
+	}
+	rows, err := b.db.Query(ctx, `
+		SELECT '`+RoleFrom+`', t.kind, t.name, t.outputs, `+settledSQL+`
+		FROM braid_edge e JOIN braid_node t ON t.id = e.from_node WHERE e.id = $1
+		UNION ALL
+		SELECT '`+RoleTo+`', t.kind, t.name, t.outputs, `+settledSQL+`
+		FROM braid_edge e JOIN braid_node t ON t.id = e.to_node WHERE e.id = $1`, id)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var role string
+		var k NodeKey
+		var out []byte
+		var ok bool
+		if err := rows.Scan(&role, &k.Kind, &k.Name, &out, &ok); err != nil {
+			return nil, false, err
+		}
+		ready = ready && ok
+		in[role] = Input{Key: k, Outputs: raw(out)}
+	}
+	return in, ready, rows.Err()
 }
 
 // recordResult saves what a driver returned for an element, in the same
@@ -468,7 +470,7 @@ func (b *Braid) recordResult(ctx context.Context, table string, id int64, instan
 				readAt = ", read_at = now()"
 			}
 			_, err = tx.Exec(ctx, `UPDATE `+table+` SET applied_hash = $2, status = $3, outputs = $4, error = NULL,
-				state = CASE WHEN spec_hash = $2 AND NOT removed THEN 'ready' ELSE 'pending' END,
+				state = CASE WHEN `+table+`_hash(id) = $2 AND NOT removed THEN 'ready' ELSE 'pending' END,
 				updated_at = now()`+readAt+` WHERE id = $1`, id, used, jsonOrNull(res.Status), jsonOrNull(res.Outputs))
 		case pending:
 			_, err = tx.Exec(ctx, `UPDATE `+table+` SET status = coalesce($2, status), error = NULL, updated_at = now()

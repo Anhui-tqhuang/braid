@@ -22,17 +22,82 @@ func (b *Braid) apply(ctx context.Context, tx *eddy.Tx, instance string, d Desir
 	if err != nil {
 		return 0, err
 	}
-	if err := upsertEdges(ctx, tx, instance, d.Edges, ids); err != nil {
+	edgeIDs, err := upsertEdges(ctx, tx, instance, d.Edges, ids)
+	if err != nil {
 		return 0, err
 	}
-	// An Apply is a new write: elements that failed for good get another go.
-	for _, table := range []string{"braid_node", "braid_edge"} {
-		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET state = 'pending', updated_at = now()
-			WHERE instance = $1 AND state = 'failed'`, instance); err != nil {
-			return 0, fmt.Errorf("retry failed elements: %w", err)
+	if err := writeRefs(ctx, tx, d, ids, edgeIDs); err != nil {
+		return 0, err
+	}
+	stmts := []string{
+		// An Apply is a new write: elements that failed for good get another go.
+		`UPDATE braid_node SET state = 'pending', updated_at = now() WHERE instance = $1 AND state = 'failed'`,
+		`UPDATE braid_edge SET state = 'pending', updated_at = now() WHERE instance = $1 AND state = 'failed'`,
+		// Ready elements whose spec or references changed have work to do.
+		`UPDATE braid_node SET state = 'pending', updated_at = now()
+			WHERE instance = $1 AND state = 'ready' AND braid_node_hash(id) <> applied_hash`,
+		`UPDATE braid_edge SET state = 'pending', updated_at = now()
+			WHERE instance = $1 AND state = 'ready' AND braid_edge_hash(id) <> applied_hash`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(ctx, stmt, instance); err != nil {
+			return 0, fmt.Errorf("update element states: %w", err)
 		}
 	}
 	return gen, nil
+}
+
+// edgeIdent identifies an edge within its instance.
+type edgeIdent struct {
+	kind     string
+	from, to int64
+}
+
+// writeRefs replaces the references of every declared node and edge. Nodes
+// and edges no longer declared keep theirs until they are removed, so what
+// they reference outlives them.
+func writeRefs(ctx context.Context, tx *eddy.Tx, d Desired, ids map[NodeKey]int64, edgeIDs map[edgeIdent]int64) error {
+	var owners, rOwner, rTarget []int64
+	var rRole []string
+	for _, n := range d.Nodes {
+		if n.Shared {
+			continue
+		}
+		owner := ids[n.Key()]
+		owners = append(owners, owner)
+		for role, target := range n.Refs {
+			rOwner, rRole, rTarget = append(rOwner, owner), append(rRole, role), append(rTarget, ids[target])
+		}
+	}
+	if err := replaceRefs(ctx, tx, "braid_node_ref", "node", owners, rOwner, rRole, rTarget); err != nil {
+		return err
+	}
+	owners, rOwner, rRole, rTarget = nil, nil, nil, nil
+	for _, e := range d.Edges {
+		owner := edgeIDs[edgeIdent{e.Kind, ids[e.From], ids[e.To]}]
+		owners = append(owners, owner)
+		for role, target := range e.Refs {
+			rOwner, rRole, rTarget = append(rOwner, owner), append(rRole, role), append(rTarget, ids[target])
+		}
+	}
+	return replaceRefs(ctx, tx, "braid_edge_ref", "edge", owners, rOwner, rRole, rTarget)
+}
+
+func replaceRefs(ctx context.Context, tx *eddy.Tx, table, col string, owners, rOwner []int64, rRole []string, rTarget []int64) error {
+	if len(owners) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE `+col+` = ANY($1)`, owners); err != nil {
+		return fmt.Errorf("write references: %w", err)
+	}
+	if len(rOwner) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO `+table+` (`+col+`, role, target)
+		SELECT * FROM unnest($1::bigint[], $2::text[], $3::bigint[])`, rOwner, rRole, rTarget); err != nil {
+		return fmt.Errorf("write references: %w", err)
+	}
+	return nil
 }
 
 // upsertInstance creates the instance, or bumps its generation, holding its
@@ -75,8 +140,6 @@ func upsertNodes(ctx context.Context, tx *eddy.Tx, instance string, nodes []Node
 		ON CONFLICT (instance, kind, name) DO UPDATE SET
 			spec = excluded.spec,
 			removed = false,
-			state = CASE WHEN braid_node.state = 'ready' AND braid_node.applied_hash <> md5(excluded.spec::text)
-				THEN 'pending' ELSE braid_node.state END,
 			updated_at = now()
 		RETURNING kind, name, id`, instance, kinds, names, specs)
 	if err != nil {
@@ -152,7 +215,7 @@ func collectIDs(rows pgx.Rows, ids map[NodeKey]int64) error {
 }
 
 // upsertEdges writes the instance's edges and marks the rest removed.
-func upsertEdges(ctx context.Context, tx *eddy.Tx, instance string, edges []Edge, ids map[NodeKey]int64) error {
+func upsertEdges(ctx context.Context, tx *eddy.Tx, instance string, edges []Edge, ids map[NodeKey]int64) (map[edgeIdent]int64, error) {
 	kinds := make([]string, len(edges))
 	froms := make([]int64, len(edges))
 	tos := make([]int64, len(edges))
@@ -165,22 +228,31 @@ func upsertEdges(ctx context.Context, tx *eddy.Tx, instance string, edges []Edge
 		ON CONFLICT (instance, kind, from_node, to_node) DO UPDATE SET
 			spec = excluded.spec,
 			removed = false,
-			state = CASE WHEN braid_edge.state = 'ready' AND braid_edge.applied_hash <> md5(excluded.spec::text)
-				THEN 'pending' ELSE braid_edge.state END,
 			updated_at = now()
-		RETURNING id`, instance, kinds, froms, tos, specs)
+		RETURNING kind, from_node, to_node, id`, instance, kinds, froms, tos, specs)
 	if err != nil {
-		return fmt.Errorf("write edges: %w", err)
+		return nil, fmt.Errorf("write edges: %w", err)
 	}
-	kept, err := pgx.CollectRows(rows, pgx.RowTo[int64])
-	if err != nil {
-		return fmt.Errorf("write edges: %w", err)
+	edgeIDs := make(map[edgeIdent]int64, len(edges))
+	kept := []int64{}
+	for rows.Next() {
+		var k edgeIdent
+		var id int64
+		if err := rows.Scan(&k.kind, &k.from, &k.to, &id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("write edges: %w", err)
+		}
+		edgeIDs[k] = id
+		kept = append(kept, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("write edges: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE braid_edge SET removed = true, updated_at = now()
-		WHERE instance = $1 AND NOT removed AND id <> ALL(coalesce($2::bigint[], '{}'))`, instance, kept); err != nil {
-		return fmt.Errorf("mark dropped edges: %w", err)
+		WHERE instance = $1 AND NOT removed AND id <> ALL($2::bigint[])`, instance, kept); err != nil {
+		return nil, fmt.Errorf("mark dropped edges: %w", err)
 	}
-	return nil
+	return edgeIDs, nil
 }
 
 // markDeleting starts deleting instance: every element is unwanted, and
@@ -264,7 +336,62 @@ func loadStates(ctx context.Context, q eddy.Querier, ids []string) ([]State, err
 	if err := loadEdges(ctx, q, ids, states, at); err != nil {
 		return nil, err
 	}
+	if err := loadRefs(ctx, q, ids, states, at); err != nil {
+		return nil, err
+	}
 	return states, nil
+}
+
+// loadRefs fills in the references of the instances' own nodes and edges.
+func loadRefs(ctx context.Context, q eddy.Querier, ids []string, states []State, at map[string]int) error {
+	rows, err := q.Query(ctx, `
+		SELECT n.instance, false, n.kind, n.name, '', '', '', '', r.role, t.kind, t.name
+		FROM braid_node_ref r JOIN braid_node n ON n.id = r.node JOIN braid_node t ON t.id = r.target
+		WHERE n.instance = ANY($1::text[]) AND n.instance <> ''
+		UNION ALL
+		SELECT e.instance, true, e.kind, '', f.kind, f.name, t.kind, t.name, r.role, x.kind, x.name
+		FROM braid_edge_ref r
+		JOIN braid_edge e ON e.id = r.edge
+		JOIN braid_node f ON f.id = e.from_node
+		JOIN braid_node t ON t.id = e.to_node
+		JOIN braid_node x ON x.id = r.target
+		WHERE e.instance = ANY($1::text[])`, ids)
+	if err != nil {
+		return fmt.Errorf("read references: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var inst, kind, name, role string
+		var isEdge bool
+		var from, to, target NodeKey
+		if err := rows.Scan(&inst, &isEdge, &kind, &name, &from.Kind, &from.Name, &to.Kind, &to.Name,
+			&role, &target.Kind, &target.Name); err != nil {
+			return fmt.Errorf("read references: %w", err)
+		}
+		s := &states[at[inst]]
+		if isEdge {
+			for i := range s.Edges {
+				if e := &s.Edges[i]; e.Kind == kind && e.From == from && e.To == to {
+					e.Refs = withRef(e.Refs, role, target)
+				}
+			}
+			continue
+		}
+		for i := range s.Nodes {
+			if n := &s.Nodes[i]; !n.Shared && n.Key == (NodeKey{Kind: kind, Name: name}) {
+				n.Refs = withRef(n.Refs, role, target)
+			}
+		}
+	}
+	return rows.Err()
+}
+
+func withRef(refs map[string]NodeKey, role string, target NodeKey) map[string]NodeKey {
+	if refs == nil {
+		refs = map[string]NodeKey{}
+	}
+	refs[role] = target
+	return refs
 }
 
 func loadNodes(ctx context.Context, q eddy.Querier, ids []string, states []State, at map[string]int) error {

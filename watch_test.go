@@ -106,7 +106,7 @@ func TestWatch_pollFindsChangesWithoutNotify(t *testing.T) {
 	}
 
 	// An instance that vanishes without notice is reported deleted.
-	if _, err := b.db.Exec(ctx, "DELETE FROM braid_edge; DELETE FROM braid_node; DELETE FROM braid_instance"); err != nil {
+	if _, err := b.db.Exec(ctx, "DELETE FROM braid_edge; DELETE FROM braid_node_ref; DELETE FROM braid_node; DELETE FROM braid_instance"); err != nil {
 		t.Fatal(err)
 	}
 	if s := next(t, w); s.Phase != PhaseDeleted || s.Instance != "i1" {

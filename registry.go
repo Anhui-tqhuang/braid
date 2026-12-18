@@ -13,6 +13,12 @@ import (
 // maxKindLen bounds kind names, which become part of eddy kind names.
 const maxKindLen = 100
 
+// Roles every edge has: its two nodes. Edge kinds cannot declare them.
+const (
+	RoleFrom = "from"
+	RoleTo   = "to"
+)
+
 // Registry holds the node and edge kinds a service knows, with the driver of
 // each. Build one at startup and give the same registrations to the API side
 // and the controller side, so both agree on kinds and scheduling. It is not
@@ -24,14 +30,14 @@ type Registry struct {
 
 type nodeKind struct {
 	driver NodeDriver
-	after  []string
+	refs   map[string]string // role -> kind of the node it must point at
 	sched  []eddy.SchedulingOption
-	deps   kindSet // every kind this kind waits for, after compile
 }
 
 type edgeKind struct {
 	from, to string
 	driver   EdgeDriver
+	refs     map[string]string
 	sched    []eddy.SchedulingOption
 }
 
@@ -39,16 +45,20 @@ type edgeKind struct {
 type KindOption func(*kindOptions)
 
 type kindOptions struct {
-	after []string
+	refs  []roleKind
 	sched []eddy.SchedulingOption
 }
 
-// After makes nodes of this kind wait until every node of the given kinds in
-// the same instance is ready, and makes those nodes wait for this kind's
-// nodes to be deleted first. It is transitive. Edge kinds cannot use it: an
-// edge always waits for the two nodes it joins.
-func After(kinds ...string) KindOption {
-	return func(o *kindOptions) { o.after = append(o.after, kinds...) }
+type roleKind struct{ role, kind string }
+
+// Ref declares that every node (or edge) of this kind references one node
+// of kind under role, as in a machine's "network". The reference is given
+// in Node.Refs (or Edge.Refs) and is required. The referencing element is
+// ensured after the node it references is ready, receives that node's
+// outputs as Inputs[role], is ensured again when those outputs change, and
+// is removed before the node it references.
+func Ref(role, kind string) KindOption {
+	return func(o *kindOptions) { o.refs = append(o.refs, roleKind{role, kind}) }
 }
 
 // Scheduling passes eddy scheduling options (eddy.MaxWorkers,
@@ -62,7 +72,7 @@ func NewRegistry() *Registry {
 	return &Registry{nodes: map[string]*nodeKind{}, edges: map[string]*edgeKind{}}
 }
 
-// Node registers a node kind and its driver. Kinds named in After may be
+// Node registers a node kind and its driver. Kinds named in Ref may be
 // registered later; New checks that they exist and form no cycle.
 func (r *Registry) Node(kind string, d NodeDriver, opts ...KindOption) error {
 	if err := r.checkName(kind); err != nil {
@@ -72,15 +82,22 @@ func (r *Registry) Node(kind string, d NodeDriver, opts ...KindOption) error {
 		return fmt.Errorf("braid: Node(%s): nil driver", kind)
 	}
 	o := options(opts)
-	if slices.Contains(o.after, kind) {
-		return fmt.Errorf("braid: Node(%s): a kind cannot come after itself", kind)
+	refs, err := roles(o.refs, nil)
+	if err != nil {
+		return fmt.Errorf("braid: Node(%s): %w", kind, err)
 	}
-	r.nodes[kind] = &nodeKind{driver: d, after: o.after, sched: o.sched}
+	for _, target := range refs {
+		if target == kind {
+			return fmt.Errorf("braid: Node(%s): a kind cannot reference its own kind", kind)
+		}
+	}
+	r.nodes[kind] = &nodeKind{driver: d, refs: refs, sched: o.sched}
 	return nil
 }
 
 // Edge registers an edge kind that joins a node of kind fromKind to a node
-// of kind toKind, and its driver.
+// of kind toKind, and its driver. The two nodes reach the driver as
+// Inputs[RoleFrom] and Inputs[RoleTo], beside any roles declared with Ref.
 func (r *Registry) Edge(kind, fromKind, toKind string, d EdgeDriver, opts ...KindOption) error {
 	if err := r.checkName(kind); err != nil {
 		return fmt.Errorf("braid: Edge: %w", err)
@@ -92,11 +109,31 @@ func (r *Registry) Edge(kind, fromKind, toKind string, d EdgeDriver, opts ...Kin
 		return fmt.Errorf("braid: Edge(%s): empty endpoint kind", kind)
 	}
 	o := options(opts)
-	if len(o.after) > 0 {
-		return fmt.Errorf("braid: Edge(%s): After is for node kinds; an edge waits for its two nodes", kind)
+	refs, err := roles(o.refs, []string{RoleFrom, RoleTo})
+	if err != nil {
+		return fmt.Errorf("braid: Edge(%s): %w", kind, err)
 	}
-	r.edges[kind] = &edgeKind{from: fromKind, to: toKind, driver: d, sched: o.sched}
+	r.edges[kind] = &edgeKind{from: fromKind, to: toKind, driver: d, refs: refs, sched: o.sched}
 	return nil
+}
+
+func roles(decl []roleKind, reserved []string) (map[string]string, error) {
+	refs := make(map[string]string, len(decl))
+	for _, rk := range decl {
+		switch {
+		case rk.role == "":
+			return nil, errors.New("Ref: empty role")
+		case rk.kind == "":
+			return nil, fmt.Errorf("Ref(%s): empty kind", rk.role)
+		case slices.Contains(reserved, rk.role):
+			return nil, fmt.Errorf("Ref(%s): role is reserved for an edge's nodes", rk.role)
+		}
+		if _, dup := refs[rk.role]; dup {
+			return nil, fmt.Errorf("Ref: role %q declared twice", rk.role)
+		}
+		refs[rk.role] = rk.kind
+	}
+	return refs, nil
 }
 
 func (r *Registry) checkName(kind string) error {
@@ -123,12 +160,13 @@ func options(opts []KindOption) kindOptions {
 	return o
 }
 
-// compiled is a checked copy of a Registry: every name resolves, the kind
-// graph has no cycle, and each node kind knows all the kinds it waits for.
+// compiled is a checked copy of a Registry: every kind name resolves and the
+// kinds nodes reference form no cycle, so no set of node references can
+// form one either.
 type compiled struct {
 	nodes map[string]*nodeKind
 	edges map[string]*edgeKind
-	order []string // node kinds, each after the kinds it depends on
+	order []string // node kinds, each after the kinds it references
 }
 
 func (r *Registry) compile() (*compiled, error) {
@@ -137,13 +175,11 @@ func (r *Registry) compile() (*compiled, error) {
 	}
 	c := &compiled{nodes: map[string]*nodeKind{}, edges: map[string]*edgeKind{}}
 	for name, nk := range r.nodes {
-		for _, dep := range nk.after {
-			if _, ok := r.nodes[dep]; !ok {
-				return nil, fmt.Errorf("braid: node kind %q comes after unknown kind %q", name, dep)
-			}
+		if err := knownKinds(r.nodes, nk.refs); err != nil {
+			return nil, fmt.Errorf("braid: node kind %q references %w", name, err)
 		}
 		cp := *nk
-		cp.after = slices.Clone(nk.after)
+		cp.refs = maps.Clone(nk.refs)
 		cp.sched = slices.Clone(nk.sched)
 		c.nodes[name] = &cp
 	}
@@ -153,7 +189,11 @@ func (r *Registry) compile() (*compiled, error) {
 				return nil, fmt.Errorf("braid: edge kind %q joins unknown node kind %q", name, end)
 			}
 		}
+		if err := knownKinds(r.nodes, ek.refs); err != nil {
+			return nil, fmt.Errorf("braid: edge kind %q references %w", name, err)
+		}
 		cp := *ek
+		cp.refs = maps.Clone(ek.refs)
 		cp.sched = slices.Clone(ek.sched)
 		c.edges[name] = &cp
 	}
@@ -162,27 +202,26 @@ func (r *Registry) compile() (*compiled, error) {
 		return nil, err
 	}
 	c.order = order
-	// Closure in dependency order: a kind's dependencies are complete
-	// before any kind that depends on it is visited.
-	for _, name := range order {
-		nk := c.nodes[name]
-		nk.deps = kindSet{}
-		for _, dep := range nk.after {
-			nk.deps[dep] = true
-			maps.Copy(nk.deps, c.nodes[dep].deps)
-		}
-	}
 	return c, nil
 }
 
-// topoOrder sorts node kinds so that each comes after the kinds it names in
-// After (Kahn's algorithm), or reports a cycle.
+func knownKinds(nodes map[string]*nodeKind, refs map[string]string) error {
+	for _, role := range slices.Sorted(maps.Keys(refs)) {
+		if _, ok := nodes[refs[role]]; !ok {
+			return fmt.Errorf("unknown kind %q as %q", refs[role], role)
+		}
+	}
+	return nil
+}
+
+// topoOrder sorts node kinds so that each comes after the kinds it
+// references (Kahn's algorithm), or reports a cycle.
 func topoOrder(nodes map[string]*nodeKind) ([]string, error) {
 	waiting := map[string]int{}
 	dependents := map[string][]string{}
 	for name, nk := range nodes {
 		waiting[name] += 0
-		for _, dep := range nk.after {
+		for _, dep := range distinct(nk.refs) {
 			waiting[name]++
 			dependents[dep] = append(dependents[dep], name)
 		}
@@ -212,17 +251,20 @@ func topoOrder(nodes map[string]*nodeKind) ([]string, error) {
 			}
 		}
 		slices.Sort(stuck)
-		return nil, fmt.Errorf("braid: node kinds form a cycle through %s", strings.Join(stuck, ", "))
+		return nil, fmt.Errorf("braid: node kinds form a cycle of references through %s", strings.Join(stuck, ", "))
 	}
 	return order, nil
 }
 
-// kindSet is a set of kind names.
-type kindSet map[string]bool
-
-func (s kindSet) sorted() []string {
-	if len(s) == 0 {
-		return nil
+// distinct returns the kinds refs point at, each once.
+func distinct(refs map[string]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, k := range refs {
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
 	}
-	return slices.Sorted(maps.Keys(s))
+	return out
 }

@@ -11,10 +11,16 @@ const (
 	vmID
 	diskID
 	attachID
+	net2ID
+	keyID
 )
 
+// n builds a planner node; a vm references net unless mods say otherwise.
 func n(id int64, kind string, state ElementState, mods ...func(*pNode)) pNode {
 	p := pNode{ID: id, Kind: kind, Want: true, State: state, Dirty: state == StatePending}
+	if kind == "vm" {
+		p.Refs = []int64{netID}
+	}
 	for _, m := range mods {
 		m(&p)
 	}
@@ -35,6 +41,8 @@ var (
 	shared       = func(p *pNode) { p.Shared = true }
 	readDue      = func(p *pNode) { p.ReadDue = true }
 	edgeUnwanted = func(p *pEdge) { p.Want = false }
+	refs         = func(ids ...int64) func(*pNode) { return func(p *pNode) { p.Refs = ids } }
+	edgeRefs     = func(ids ...int64) func(*pEdge) { return func(p *pEdge) { p.Refs = ids } }
 )
 
 func TestPlan(t *testing.T) {
@@ -166,11 +174,41 @@ func TestPlan(t *testing.T) {
 			},
 			want: plan{ReadNodes: []int64{netID}, Phase: PhaseReady},
 		},
+		{
+			name: "node_waits_only_for_the_node_it_references",
+			in: planInput{
+				// vm references net2, which is ready; net is still pending.
+				Nodes: []pNode{n(netID, "net", StateEnsuring, dirty), n(net2ID, "net", StateReady), n(vmID, "vm", StatePending, refs(net2ID))},
+			},
+			want: plan{EnsureNodes: []int64{netID, vmID}, Phase: PhaseChanging},
+		},
+		{
+			name: "unreferenced_node_is_removed_while_others_stay",
+			in: planInput{
+				Nodes: []pNode{n(netID, "net", StateReady, unwanted), n(net2ID, "net", StateReady), n(vmID, "vm", StateReady, refs(net2ID))},
+			},
+			want: plan{RemoveNodes: []int64{netID}, Phase: PhaseChanging},
+		},
+		{
+			name: "edge_waits_for_the_node_it_references",
+			in: planInput{
+				Nodes: []pNode{n(netID, "net", StateReady), n(vmID, "vm", StateReady), n(diskID, "disk", StateReady), n(keyID, "key", StatePending)},
+				Edges: []pEdge{e(attachID, vmID, diskID, StatePending, edgeRefs(keyID))},
+			},
+			want: plan{EnsureNodes: []int64{keyID}, Phase: PhaseChanging},
+		},
+		{
+			name: "node_referenced_by_an_edge_waits_for_its_removal",
+			in: planInput{
+				Nodes: []pNode{n(netID, "net", StateReady), n(vmID, "vm", StateReady), n(diskID, "disk", StateReady), n(keyID, "key", StateReady, unwanted)},
+				Edges: []pEdge{e(attachID, vmID, diskID, StateReady, edgeRefs(keyID), edgeUnwanted)},
+			},
+			want: plan{RemoveEdges: []int64{attachID}, Phase: PhaseChanging},
+		},
 	}
-	c := testCompiled(t)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := c.plan(tt.in)
+			got := makePlan(tt.in)
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("plan =\n  %+v\nwant\n  %+v", got, tt.want)
 			}

@@ -27,9 +27,11 @@ go get github.com/Anhui-tqhuang/braid
 ```go
 reg := braid.NewRegistry()
 reg.Node("network", networks)                            // a NodeDriver
-reg.Node("machine", machines, braid.After("network"))    // created after networks, deleted before them
+reg.Node("machine", machines, braid.Ref("network", "network")) // every machine references one network, as "network"
 reg.Node("volume", volumes, braid.Scheduling(eddy.MaxWorkers(4), eddy.Timeout(5*time.Minute)))
-reg.Edge("attached", "machine", "volume", attachments)   // an EdgeDriver; joins a machine to a volume
+reg.Node("key", keys)
+reg.Edge("attached", "machine", "volume", attachments,   // an EdgeDriver; joins a machine to a volume
+    braid.Ref("key", "key"))                             // and references the key to attach it with
 
 db, _ := eddy.Open(ctx, pool)
 braid.Migrate(ctx, pool)                                 // creates braid's tables if needed
@@ -42,11 +44,14 @@ b, _ := braid.New(db, reg)
 gen, err := b.Apply(ctx, db, "acme/web", braid.Desired{
     Nodes: []braid.Node{
         {Kind: "network", Name: "net", Spec: json.RawMessage(`{"cidr":"10.0.0.0/16"}`)},
-        {Kind: "machine", Name: "web-1", Spec: json.RawMessage(`{"size":"m"}`)},
+        {Kind: "machine", Name: "web-1", Spec: json.RawMessage(`{"size":"m"}`),
+            Refs: map[string]braid.NodeKey{"network": {Kind: "network", Name: "net"}}},
         {Kind: "volume", Name: "data", Spec: json.RawMessage(`{"gb":100}`)},
+        {Kind: "key", Name: "data-key"},
     },
     Edges: []braid.Edge{
-        {Kind: "attached", From: braid.NodeKey{Kind: "machine", Name: "web-1"}, To: braid.NodeKey{Kind: "volume", Name: "data"}},
+        {Kind: "attached", From: braid.NodeKey{Kind: "machine", Name: "web-1"}, To: braid.NodeKey{Kind: "volume", Name: "data"},
+            Refs: map[string]braid.NodeKey{"key": {Kind: "key", Name: "data-key"}}},
     },
 })
 
@@ -90,17 +95,41 @@ type EdgeDriver interface {
 }
 ```
 
-- **`Result{Status, Outputs}`.** Status is for callers to see. Outputs are for other drivers: a node gets the outputs of the nodes it comes `After` in `NodeRequest.Inputs`, and an edge gets the outputs of both its nodes.
+- **`Result{Status, Outputs}`.** Status is for callers to see. Outputs are for other drivers (see [References](#references)).
 - **What a driver returns decides what happens next.** `nil` is done. An error is retried with backoff. `braid.Pending(d)` means started but not finished: braid checks again after `d`, saves the returned Status as progress, and does not count it as a failure. `braid.Permanent(err)` marks the element failed and the instance `degraded` until the next `Apply`.
 - **Every call must be idempotent.** A call may be repeated after a crash or a lost reply.
 
+## References
+
+How does a machine learn about the network it was created in? Through braid, by a **reference**: the network's driver returns the network's id in its `Outputs`, and braid hands them to the machine's driver.
+
+```go
+reg.Node("machine", machines, braid.Ref("network", "network"))   // the kind declares the role
+
+braid.Node{Kind: "machine", Name: "web-1", Spec: spec,            // each node names its target
+    Refs: map[string]braid.NodeKey{"network": {Kind: "network", Name: "net-a"}}}
+
+func (machines) Ensure(ctx context.Context, r braid.NodeRequest) (braid.Result, error) {
+    net := r.Inputs["network"]                                    // braid.Input{Key, Outputs}
+    var out struct{ ID string }
+    json.Unmarshal(net.Outputs, &out)
+    ...
+}
+```
+
+- **A reference is between nodes, not kinds.** With two networks in an instance, each machine gets the one it names and waits only for that one.
+- **Edges get the same.** An edge's two nodes are `Inputs[braid.RoleFrom]` and `Inputs[braid.RoleTo]`, and an edge kind can declare roles of its own with `Ref`, such as the key an attachment needs.
+- **Outputs that change reach the elements that use them.** braid ensures an element with a hash of its spec and of the outputs of everything it references. When a referenced node's outputs change (it was updated, or recreated after drift), every element referencing it is ensured again, even though its own spec did not change.
+- **Checked when written.** Every role a kind declares must be given, no other, and each must name a node of the declared kind in the same `Desired`. A shared node cannot have references, but instance nodes and edges may reference shared nodes.
+- **Refs or an edge?** A reference says "I need this to exist first, and I read its outputs" (a machine in a network). An edge is a relationship with a lifecycle and driver of its own, made after both nodes exist (attaching a volume, granting access).
+
 ## How work is ordered
 
-- **Creating and updating.** An element runs when it is new or its spec changed, and everything it waits for is ready with its current spec. A node waits for every node of the kinds it comes `After` (transitively). An edge waits for its two nodes. Elements that are ready to run all run at once.
-- **Removing** goes the other way: an edge first, then a node once no edge joins it and no node of a later kind remains.
+- **Creating and updating.** An element runs when it is new, its spec changed, or the outputs it references changed, and every node it references (for an edge, its two nodes too) is ready. Elements that can run all run at once.
+- **Removing** goes the other way: a node goes once no edge joins it and nothing references it.
 - **Specs are compared by their JSON value.** Key order and spacing don't count as a change.
-- **Changing an edge's nodes** removes one edge and adds another, since an edge is identified by its kind and its two nodes.
-- **Cycles** between kinds are rejected by `New`. The element graph follows the kind graph, so it cannot have one.
+- **Changing an edge's nodes** removes one edge and adds another, since an edge is identified by its kind and its two nodes. Changing a reference keeps the element and ensures it again with the new input.
+- **Cycles** between kinds are rejected by `New`, and a kind cannot reference its own kind, so references between nodes cannot form a cycle.
 - **Drift.** Every ready node is read through its driver every `WithReadEvery` (10 minutes by default). A node that reports `ErrGone` is ensured again.
 
 ## Status
@@ -113,7 +142,7 @@ type EdgeDriver interface {
 | `Generation` | Goes up on every `Apply` and `Delete` |
 | `ObservedGeneration` | The generation last fully converged; `s.Caught()` is ready at the latest generation |
 | `Version` | Goes up on every change to the instance or any of its elements |
-| `Nodes`, `Edges` | Each element's spec, `State` (`pending`, `ensuring`, `ready`, `failed`, `removing`), `Removed`, the driver's last `Result`, and its last `Error` |
+| `Nodes`, `Edges` | Each element's spec, `Refs`, `State` (`pending`, `ensuring`, `ready`, `failed`, `removing`), `Removed`, the driver's last `Result`, and its last `Error` |
 
 ## Watch
 
@@ -134,7 +163,7 @@ A node with `Shared: true` lives outside any one instance:
 - **Kept when instances go.** Deleting an instance, or dropping the node from its desired state, only ends that instance's use, after its edges to the node are removed.
 - **Removed only when you say so.** `b.ReleaseShared(ctx, db, key)` lets its driver delete it once no instance uses it. After that, declaring it fails with `ErrSharedReleased`.
 
-Shared nodes get no `Inputs` and wait for nothing; instance nodes still wait for the shared nodes of the kinds they come `After`.
+A shared node has no references and waits for nothing; instance nodes and edges that reference it wait for it.
 
 ## Tables
 
@@ -143,9 +172,10 @@ Shared nodes get no `Inputs` and wait for nothing; instance nodes still wait for
 | Table | Holds |
 |---|---|
 | `braid_instance` | id, generation, observed generation, phase, version |
-| `braid_node` | Each node's spec, the hash of the spec last ensured, state, status, outputs and last error (`instance = ''` for shared nodes) |
+| `braid_node` | Each node's spec, the hash of the spec and inputs last ensured, state, status, outputs and last error (`instance = ''` for shared nodes) |
 | `braid_node_use` | Which instances use which shared nodes |
 | `braid_edge` | Each edge, the same columns as a node |
+| `braid_node_ref`, `braid_edge_ref` | References by role, from a node or an edge to the node it needs |
 
 The jobs live in eddy's (River's) tables: `braid.instance` plans an instance, and `braid.node.<kind>` and `braid.edge.<kind>` run one element's driver. Every driver kind is its own eddy kind, so each has its own retries, and `braid.Scheduling` gives it eddy's `MaxWorkers`, `Priority` or `Timeout`.
 
