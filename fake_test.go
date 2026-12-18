@@ -139,7 +139,9 @@ func (f fakeNode) Delete(_ context.Context, r NodeRequest) error {
 
 type fakeEdge struct{ w *world }
 
-func edgeKey(kind string, from, to NodeKey) string { return kind + " " + from.String() + "->" + to.String() }
+func edgeKey(kind string, from, to NodeKey) string {
+	return kind + " " + from.String() + "->" + to.String()
+}
 
 func (f fakeEdge) Ensure(_ context.Context, r EdgeRequest) (Result, error) {
 	if len(r.FromOutputs) == 0 || len(r.ToOutputs) == 0 {
