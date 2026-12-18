@@ -17,7 +17,13 @@ import (
 // waitFor bounds how long a test waits for an event before failing.
 const waitFor = 20 * time.Second
 
-var quiet = slog.New(slog.DiscardHandler)
+// quiet discards logs unless BRAID_TEST_LOG is set.
+var quiet = func() *slog.Logger {
+	if os.Getenv("BRAID_TEST_LOG") != "" {
+		return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	return slog.New(slog.DiscardHandler)
+}()
 
 // testPool returns a pool on a fresh, empty schema. It skips the test unless
 // BRAID_TEST_DATABASE_URL is set.
