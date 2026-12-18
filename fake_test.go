@@ -16,9 +16,9 @@ import (
 // every call is reported on calls so tests can wait for it.
 type world struct {
 	mu      sync.Mutex
-	exists  map[string]json.RawMessage // key -> spec
+	exists  map[string]json.RawMessage  // key -> spec
 	inputs  map[string]map[string]Input // element key -> what its driver last got
-	fail    map[string]error // next Ensure of key returns this, then it is cleared unless sticky
+	fail    map[string]error            // next Ensure of key returns this, then it is cleared unless sticky
 	sticky  map[string]bool
 	pending map[string]int // Ensure of key returns Pending this many more times
 	calls   chan string
