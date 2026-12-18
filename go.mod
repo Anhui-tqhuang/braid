@@ -3,7 +3,7 @@ module github.com/Anhui-tqhuang/braid
 go 1.26.0
 
 require (
-	github.com/Anhui-tqhuang/eddy v0.0.0
+	github.com/Anhui-tqhuang/eddy v0.0.0-20261218091431-d569c91f30ba
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.12.0
 )
@@ -24,5 +24,3 @@ require (
 	golang.org/x/sync v0.24.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 )
-
-replace github.com/Anhui-tqhuang/eddy => ../eddy

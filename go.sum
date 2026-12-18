@@ -1,3 +1,5 @@
+github.com/Anhui-tqhuang/eddy v0.0.0-20261218091431-d569c91f30ba h1:uxAuHzBHvn3N5F42YtZcwRrcZXfdEhZEuv14EEy1eCI=
+github.com/Anhui-tqhuang/eddy v0.0.0-20261218091431-d569c91f30ba/go.mod h1:mi+/PzPlV/Pb+Ksny1jRuftg3ULDHELQxbJGm82F16E=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
